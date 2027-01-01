@@ -1,6 +1,6 @@
-require 'bitarray'
-require 'digest'
-require 'redis'
+require "bitarray"
+require "digest"
+require "redis"
 
 class BloomFilter
   REDIS_KEY = "bloom_filter_data".freeze
@@ -9,7 +9,7 @@ class BloomFilter
     @fp_prob = fp_prob
     @size = calculate_bit_size
     @hash_count = calculate_hash_count
-    @redis = Redis.new(url: ENV['REDIS_URL'])
+    @redis = Redis.new(url: ENV["REDIS_URL"])
     @bit_array = BitArray.new(@size)
     preload_existing_usernames if @bit_array.count(true).zero? # Only load if empty
   end
@@ -24,14 +24,6 @@ class BloomFilter
   end
 
   private
-
-  def load_or_initialize_bitarray
-    if (data = @redis.get(REDIS_KEY))
-      Marshal.load(data)
-    else
-      BitArray.new(@size)
-    end
-  end
 
   def preload_existing_usernames
     User.pluck(:username).each do |username|

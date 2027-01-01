@@ -8,14 +8,14 @@ A small Rails 8 (API-only) app that experiments with fast **username availabilit
 
 ### 1. Validating a username
 
-`User` has a custom validation, `unique_username_with_bloom` ([`app/models/user.rb`](app/models/user.rb)), that runs on every `valid?` / `save`. The filter is a single process-wide instance, `BLOOM_FILTER`, created at boot in [`config/initializers/bloom_filter.rb`](config/initializers/bloom_filter.rb).
+`User` has a custom validation, `unique_username_with_bloom` ([`app/models/user.rb`](app/models/user.rb)), that runs on every `valid?` / `save`. The filter is a single process-wide instance returned by `User.bloom_filter`, built from the `users` table the first time it is needed (guarded by a mutex so concurrent Puma threads build it only once).
 
 ```mermaid
 flowchart TD
     A(["User#valid? / save"]) --> B{"username blank?"}
     B -- yes --> Z["presence validation fails"]
-    B -- no --> C{"BLOOM_FILTER.include?<br/>(username.downcase)"}
-    C -- "no: definitely never seen" --> D["BLOOM_FILTER.add(username.downcase)<br/>no database query"]
+    B -- no --> C{"User.bloom_filter.include?<br/>(username.downcase)"}
+    C -- "no: definitely never seen" --> D["User.bloom_filter.add(username.downcase)<br/>no database query"]
     D --> OK(["valid: name is new"])
     C -- "yes: maybe seen" --> E[("SELECT 1 FROM users<br/>WHERE username = ? LIMIT 1")]
     E -- "row found" --> TAKEN(["invalid: 'is already taken'"])
@@ -30,14 +30,14 @@ The filter only ever answers *"definitely not present"* or *"possibly present"*,
 
 - **Sizing** uses the standard formulas for `n` expected items and a target false-positive rate `p`: bit count `m = ⌈-n·ln(p) / (ln 2)²⌉`, hash count `k = ⌈(m/n)·ln 2⌉`.
 - **Hashing** derives `k` indexes by hashing `"#{item}-#{i}"` with SHA-256 for `i = 0…k-1`, each taken modulo `m`.
-- **Boot:** the constructor loads every `username` from the `users` table (`User.pluck(:username)`), lowercases it and sets its bits.
+- **Build:** the constructor loads every `username` from the `users` table (`User.pluck(:username)`), lowercases it and sets its bits.
 - **Persistence:** after the preload and after every `add`, the whole bit array is `Marshal`-dumped into Redis under the key `bloom_filter_data`. (The snapshot is written but never read back; see [Limitations](#limitations).)
 
 Two configurations are used in the code:
 
 | Where | Expected items `n` | False-positive rate `p` | Bits `m` | Hashes `k` | Memory |
 |---|---|---|---|---|---|
-| `BLOOM_FILTER` (model validation) | 100,000 | 0.001 (0.1%) | 1,437,759 | 10 | ~176 KiB |
+| `User.bloom_filter` (model validation) | 100,000 | 0.001 (0.1%) | 1,437,759 | 10 | ~176 KiB |
 | `UserGenerator` (per run) | `2 × total_users` | 0.0001 (0.01%) | e.g. 38,340,234 for 1M users | 14 | e.g. ~4.6 MiB for 1M users |
 
 ### 3. Generating users in bulk
@@ -73,7 +73,7 @@ Each username in a batch is produced like this:
 
 ## Tech stack
 
-- Ruby 3.4.3, Rails 8.0.2 in API-only mode
+- Ruby 3.4.13, Rails 8.1 in API-only mode
 - PostgreSQL (Docker Compose uses `postgres:13-alpine`)
 - Redis 6 (via the `redis` 4.x and `hiredis` gems), used for the filter snapshot
 - `bitarray` for the filter's bit storage, `faker` for generated usernames
@@ -85,24 +85,23 @@ Each username in a batch is produced like this:
 ```text
 app/
   lib/bloom_filter.rb             # Bloom filter: sizing, SHA-256 hashing, DB preload, Redis snapshot
-  models/user.rb                  # presence + Bloom-filter-backed uniqueness validation
+  models/user.rb                  # presence + Bloom-filter-backed uniqueness validation; lazy User.bloom_filter
   services/user_generator.rb      # bulk fake-user generator (batches of 1,000, insert_all, retries)
 config/
-  initializers/bloom_filter.rb    # builds the global BLOOM_FILTER after boot
   database.yml                    # PostgreSQL, reads DATABASE_URL
   deploy.yml                      # Kamal deploy config (generator template)
 db/
   migrate/…_create_users.rb       # users(username, timestamps)
   schema.rb
 docker-compose.yml                # web, db (Postgres), redis, pgadmin
-Dockerfile                        # development image (ruby:3.4.3-slim)
+Dockerfile                        # development image (ruby:3.4.13-slim)
 pgadmin/servers.json              # pre-registers the Compose Postgres in pgAdmin
 .github/workflows/ci.yml          # Brakeman, RuboCop, tests
 ```
 
 ## Running locally
 
-> **First-run gotcha:** the Bloom filter initializer reads `users` as soon as Rails boots, and every `bin/rails` command (including `db:create`) boots the app. On a brand-new database they fail with `database "username_checker_development" does not exist`. Until the initializer is guarded, create the schema once with the initializer moved aside (the steps below do this). Redis must also be reachable at boot, because the filter writes its snapshot there.
+Redis must be reachable whenever usernames are validated, because the filter writes its snapshot there.
 
 ### With Docker Compose
 
@@ -112,9 +111,7 @@ Compose starts Rails on port 3000, PostgreSQL on 5432, Redis on 6379 and pgAdmin
 docker compose build
 docker compose up -d db redis
 
-# one-time: create and load the schema with the Bloom filter initializer moved aside
-docker compose run --rm web bash -c \
-  "mv config/initializers/bloom_filter.rb /tmp/bf.rb && bin/rails db:prepare; mv /tmp/bf.rb config/initializers/bloom_filter.rb"
+docker compose run --rm web bin/rails db:prepare   # create the database and load the schema
 
 docker compose up -d web
 curl -i http://localhost:3000/up   # 200 OK
@@ -122,14 +119,14 @@ curl -i http://localhost:3000/up   # 200 OK
 
 ### Without Docker
 
-You need Ruby 3.4.3, PostgreSQL and Redis running locally.
+You need Ruby 3.4.13, PostgreSQL and Redis running locally.
 
 ```bash
 bundle install
 export DATABASE_URL=postgres://postgres:password@localhost:5432/username_checker_development  # or rely on config/database.yml defaults
 export REDIS_URL=redis://localhost:6379/1                                                      # defaults to localhost:6379 if unset
 
-mv config/initializers/bloom_filter.rb /tmp/bf.rb && bin/rails db:prepare; mv /tmp/bf.rb config/initializers/bloom_filter.rb
+bin/rails db:prepare
 bin/rails server
 ```
 
@@ -145,17 +142,17 @@ User.new(username: "bob").valid?      # filter miss -> true, no DB query
 UserGenerator.generate(100_000)       # bulk-insert fake users, 1,000 per INSERT
 ```
 
-`db/seeds.rb` is the empty Rails default. `UserGenerator` is the way to populate data. Restart the Rails process after a bulk generation so `BLOOM_FILTER` is rebuilt with the new names.
+`db/seeds.rb` is the empty Rails default. `UserGenerator` is the way to populate data. Restart the Rails process (or start a new console) after a bulk generation so `User.bloom_filter` is rebuilt with the new names.
 
 ### Tests, lint and security scan
 
 ```bash
-bin/rails test      # runs, but the suite is still empty (test/models/user_test.rb is a stub)
+bin/rails test      # model validation paths and the generator (needs PostgreSQL and Redis)
 bin/rubocop
 bin/brakeman
 ```
 
-The test database has the same first-run gotcha: create it once with `RAILS_ENV=test` and the initializer moved aside, as above. GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs Brakeman, RuboCop and the tests on pushes to `main` and on pull requests. The test job's Redis service is commented out, so it will also hit the boot-time Redis and database dependency.
+With Docker Compose: `docker compose run --rm -e RAILS_ENV=test -e DATABASE_URL=postgres://postgres:password@db:5432 web bin/rails db:test:prepare test`. GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs Brakeman, RuboCop and the tests, with PostgreSQL and Redis services, on pushes to `main` and on pull requests.
 
 ## Deployment (Kamal)
 
@@ -170,12 +167,12 @@ The test database has the same first-run gotcha: create it once with `RAILS_ENV=
 
 These are properties of the current code worth knowing before reusing the idea:
 
-- **The filter lives in process memory.** Each Rails process (every Puma worker, console, runner) builds its own `BLOOM_FILTER` at boot from `User.pluck(:username)`, which is a full table scan. A name added in one process is unknown to the others until they restart, and because a filter miss skips the database, another process can accept a duplicate.
-- **Redis is write-only.** The bit array is saved to Redis on every `add`, but the load path (`load_or_initialize_bitarray`) is never called, so the snapshot isn't used to warm up new processes or share state. Each save also serializes the *entire* bit array, so every added name costs a full `SET` (in the generator, once per generated name).
+- **The filter lives in process memory.** Each Rails process (every Puma worker, console, runner) builds its own filter from `User.pluck(:username)` on its first validation, which is a full table scan. A name added in one process is unknown to the others until they restart, and because a filter miss skips the database, another process can accept a duplicate.
+- **Redis is write-only.** The bit array is saved to Redis on every `add`, but nothing reads it back, so the snapshot isn't used to warm up new processes or share state. Each save also serializes the *entire* bit array, so every added name costs a full `SET` (in the generator, once per generated name).
 - **No database-level uniqueness.** `users.username` has no unique index (and no `NOT NULL`), so the validation is check-then-insert and two concurrent requests can both pass it.
 - **Case handling differs.** The filter stores lowercased names, but the confirming query is an exact, case-sensitive match. `alice` is accepted even if `Alice` exists.
 - **Names are added during validation, not after save.** A record that fails to save still leaves its name in the filter. That only raises the false-positive rate; it never causes a wrong "taken".
-- **Fixed capacity.** `BLOOM_FILTER` is sized for 100,000 names. Beyond that the false-positive rate rises, and there's no resize or rebuild other than restarting.
-- **Boot depends on the database and Redis.** Building the filter in an `after_initialize` hook means every Rails command, including `db:create` and `db:test:prepare`, needs an existing `users` table and a reachable Redis (see [Running locally](#running-locally)).
-- **Generator batches are rounded up.** It always builds whole batches of 1,000, so `generate(1_500)` creates 2,000 users. A retried batch appends new names to the batch that failed instead of starting fresh. Bulk-inserted names are not added to the running process's `BLOOM_FILTER`.
+- **Fixed capacity.** `User.bloom_filter` is sized for 100,000 names. Beyond that the false-positive rate rises, and there's no resize or rebuild other than restarting.
+- **The first validation pays for the build.** The filter is built lazily, so the first username check in each process runs the full-table preload before answering.
+- **Generator batches are rounded up.** It always builds whole batches of 1,000, so `generate(1_500)` creates 2,000 users. A retried batch appends new names to the batch that failed instead of starting fresh. Bulk-inserted names are not added to the running process's `User.bloom_filter`.
 - **No API yet.** Only `/up` is routed; availability checks happen through the model.
