@@ -46,7 +46,7 @@ group :development, :test do
   gem "rubocop-rails-omakase", require: false
 
   gem "bitarray" # For Bloom Filter
-  gem "redis", "~> 5.4"
+  gem "redis", "~> 6.1"
   gem "hiredis", "~> 0.6" # For better Redis performance
 
   gem "faker", "~> 3.5"
