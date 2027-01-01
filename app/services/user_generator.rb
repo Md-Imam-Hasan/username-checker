@@ -15,7 +15,7 @@ class UserGenerator
     (total_users.to_f / BATCH_SIZE).ceil.times do |batch|
       users = []
       retries = 0
-      
+
       begin
         BATCH_SIZE.times do
           username = generate_unique_username(bloom_filter)
@@ -41,14 +41,14 @@ class UserGenerator
 
   def generate_unique_username(bloom_filter)
     retries = 0
-    
+
     loop do
       # More varied username generation
       username = [
         Faker::Internet.username(specifier: 8..20), # Not using unique here
         SecureRandom.hex(3).downcase,
-        Time.now.to_f.to_s.gsub('.','')[-4..-1]
-      ].join('_').gsub(/[^a-z0-9_]/, '')[0..24] # Ensure valid format
+        Time.now.to_f.to_s.gsub(".", "")[-4..-1]
+      ].join("_").gsub(/[^a-z0-9_]/, "")[0..24] # Ensure valid format
 
       unless bloom_filter.include?(username)
         bloom_filter.add(username)

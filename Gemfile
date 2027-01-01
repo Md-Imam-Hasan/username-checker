@@ -1,7 +1,7 @@
 source "https://rubygems.org"
 
 # Bundle edge Rails instead: gem "rails", github: "rails/rails", branch: "main"
-gem "rails", "~> 8.0.2"
+gem "rails", "~> 8.1.0"
 # Use postgresql as the database for Active Record
 gem "pg", "~> 1.6"
 # Use the Puma web server [https://github.com/puma/puma]
@@ -45,9 +45,9 @@ group :development, :test do
   # Omakase Ruby styling [https://github.com/rails/rubocop-rails-omakase/]
   gem "rubocop-rails-omakase", require: false
 
-  gem 'bitarray' # For Bloom Filter
-  gem 'redis', '~> 5.4'
-  gem 'hiredis', '~> 0.6' # For better Redis performance
+  gem "bitarray" # For Bloom Filter
+  gem "redis", "~> 5.4"
+  gem "hiredis", "~> 0.6" # For better Redis performance
 
-  gem 'faker', '~> 3.5'
+  gem "faker", "~> 3.5"
 end
