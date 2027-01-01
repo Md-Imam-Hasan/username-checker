@@ -6,20 +6,73 @@ A small Rails 8 (API-only) app that experiments with fast **username availabilit
 
 ## How it works
 
+### Architecture at a glance
+
+```mermaid
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif", "fontSize": "15px", "lineColor": "#64748b", "primaryTextColor": "#0f172a", "edgeLabelBackground": "#f8fafc", "clusterBkg": "transparent", "clusterBorder": "#94a3b8", "titleColor": "#64748b"}, "flowchart": {"curve": "basis", "padding": 14}}}%%
+flowchart LR
+    subgraph app["Rails process (Puma worker, console or runner)"]
+        direction TB
+        M["👤 <b>User model</b><br/>unique_username_with_bloom"]:::entry
+        BF["⚡ <b>User.bloom_filter</b><br/>in-memory bit array<br/>1.44M bits · 10 hashes"]:::fast
+        UG["🏭 <b>UserGenerator</b><br/>own BloomFilter per run"]:::fast
+    end
+    PG[("🗄️ <b>PostgreSQL</b><br/>users table")]:::db
+    RD[("<b>Redis</b><br/>bloom_filter_data")]:::store
+
+    PG == "① User.pluck on first use" ==> BF
+    M == "② include? / add" ==> BF
+    M -. "③ exists? only on a filter hit" .-> PG
+    BF -. "snapshot on every add<br/>(never read back)" .-> RD
+    UG == "insert_all · 1,000 rows per batch" ==> PG
+
+    style app fill:transparent,stroke:#6366f1,stroke-width:2px,stroke-dasharray:6 4
+
+    classDef entry fill:#e0e7ff,stroke:#4f46e5,stroke-width:2px,color:#1e1b4b
+    classDef fast fill:#d1fae5,stroke:#059669,stroke-width:2px,color:#064e3b
+    classDef db fill:#e0f2fe,stroke:#0284c7,stroke-width:2px,color:#082f49
+    classDef store fill:#ffe4e6,stroke:#e11d48,stroke-width:2px,color:#4c0519
+```
+
+The filter is built once per process from the `users` table, the first time a username is validated. After that, a name the filter has never seen is accepted without touching PostgreSQL. Only filter hits go to the database.
+
 ### 1. Validating a username
 
 `User` has a custom validation, `unique_username_with_bloom` ([`app/models/user.rb`](app/models/user.rb)), that runs on every `valid?` / `save`. The filter is a single process-wide instance returned by `User.bloom_filter`, built from the `users` table the first time it is needed (guarded by a mutex so concurrent Puma threads build it only once).
 
 ```mermaid
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif", "fontSize": "15px", "lineColor": "#64748b", "primaryTextColor": "#0f172a", "edgeLabelBackground": "#f8fafc", "clusterBkg": "transparent", "clusterBorder": "#94a3b8", "titleColor": "#64748b"}, "flowchart": {"curve": "basis", "padding": 14}}}%%
 flowchart TD
-    A(["User#valid? / save"]) --> B{"username blank?"}
-    B -- yes --> Z["presence validation fails"]
-    B -- no --> C{"User.bloom_filter.include?<br/>(username.downcase)"}
-    C -- "no: definitely never seen" --> D["User.bloom_filter.add(username.downcase)<br/>no database query"]
-    D --> OK(["valid: name is new"])
-    C -- "yes: maybe seen" --> E[("SELECT 1 FROM users<br/>WHERE username = ? LIMIT 1")]
-    E -- "row found" --> TAKEN(["invalid: 'is already taken'"])
-    E -- "no row" --> FP(["valid: it was a false positive"])
+    A(["✍️ <b>User#valid?</b> / <b>save</b>"]):::entry --> B{"username<br/>blank?"}:::decision
+    B -- yes --> Z(["❌ presence validation fails"]):::bad
+    B -- no --> C{"⚡ User.bloom_filter.include?<br/>(username.downcase)"}:::decision
+
+    subgraph mem[" "]
+        D["User.bloom_filter.add(name)<br/>set bits in memory<br/>+ snapshot to Redis"]:::fast
+        OK(["✅ valid: name is new"]):::good
+    end
+
+    subgraph dbp[" "]
+        E[("SELECT 1 FROM users<br/>WHERE username = ?<br/>LIMIT 1")]:::db
+        TAKEN(["❌ invalid: is already taken"]):::bad
+        FP(["✅ valid: it was a false positive"]):::good
+    end
+
+    C == "⚡ miss: never seen<br/>skip PostgreSQL" ==> D
+    D --> OK
+    C -. "🗄️ hit: maybe seen<br/>ask PostgreSQL" .-> E
+    E -- "row found" --> TAKEN
+    E -- "no row" --> FP
+
+    style mem fill:transparent,stroke:#059669,stroke-width:2px,stroke-dasharray:6 4
+    style dbp fill:transparent,stroke:#0284c7,stroke-width:2px,stroke-dasharray:6 4
+
+    classDef entry fill:#e0e7ff,stroke:#4f46e5,stroke-width:2px,color:#1e1b4b
+    classDef decision fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#451a03
+    classDef fast fill:#d1fae5,stroke:#059669,stroke-width:2px,color:#064e3b
+    classDef db fill:#e0f2fe,stroke:#0284c7,stroke-width:2px,color:#082f49
+    classDef good fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
+    classDef bad fill:#ffe4e6,stroke:#e11d48,stroke-width:2px,color:#4c0519
 ```
 
 The filter only ever answers *"definitely not present"* or *"possibly present"*, so the expensive path (a database round trip) is taken only for names that really exist plus a small, tunable fraction of false positives.
@@ -45,16 +98,33 @@ Two configurations are used in the code:
 [`app/services/user_generator.rb`](app/services/user_generator.rb) fills the table with fake users. It builds its **own** Bloom filter (pre-loaded from the database, sized for twice the requested count) to avoid generating duplicates without querying the database for each candidate.
 
 ```mermaid
+%%{init: {"theme": "base", "themeVariables": {"fontFamily": "ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif", "fontSize": "15px", "lineColor": "#64748b", "primaryTextColor": "#0f172a", "edgeLabelBackground": "#f8fafc", "clusterBkg": "transparent", "clusterBorder": "#94a3b8", "titleColor": "#64748b"}, "flowchart": {"curve": "basis", "padding": 14}}}%%
 flowchart TD
-    S(["UserGenerator.generate(total)"]) --> F["new BloomFilter<br/>n = 2 × total, p = 0.0001<br/>(preloads existing usernames)"]
-    F --> L{"batches left?<br/>⌈total / 1000⌉ in all"}
-    L -- no --> DONE(["print summary"])
-    L -- yes --> G["generate 1,000 usernames<br/>each checked against the filter"]
-    G --> I[("User.insert_all(batch)<br/>one multi-row INSERT")]
-    I -- ok --> L
-    I -- error --> RT{"fewer than 3<br/>attempts so far?"}
+    S(["🏭 <b>UserGenerator.generate(total)</b>"]):::entry --> F["⚡ new BloomFilter<br/>n = 2 × total · p = 0.0001<br/>preloads existing usernames"]:::fast
+    F --> L{"batches left?<br/>⌈total / 1000⌉ in all"}:::decision
+    L -- no --> DONE(["✅ print summary"]):::good
+
+    subgraph batch["🔁 One batch of 1,000"]
+        G["🎲 generate 1,000 usernames<br/>each checked against the filter"]:::fast
+        I[("🗄️ User.insert_all(batch)<br/>one multi-row INSERT")]:::db
+        RT{"fewer than 3<br/>attempts so far?"}:::decision
+    end
+
+    L -- yes --> G
+    G --> I
+    I == ok ==> L
+    I -. error .-> RT
     RT -- "yes: sleep 1s, retry" --> G
-    RT -- no --> X(["raise: batch failed after 3 attempts"])
+    RT -- no --> X(["❌ raise: batch failed after 3 attempts"]):::bad
+
+    style batch fill:transparent,stroke:#d97706,stroke-width:2px,stroke-dasharray:6 4
+
+    classDef entry fill:#e0e7ff,stroke:#4f46e5,stroke-width:2px,color:#1e1b4b
+    classDef decision fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#451a03
+    classDef fast fill:#d1fae5,stroke:#059669,stroke-width:2px,color:#064e3b
+    classDef db fill:#e0f2fe,stroke:#0284c7,stroke-width:2px,color:#082f49
+    classDef good fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
+    classDef bad fill:#ffe4e6,stroke:#e11d48,stroke-width:2px,color:#4c0519
 ```
 
 Each username in a batch is produced like this:
@@ -69,7 +139,7 @@ Each username in a batch is produced like this:
 
 - **No false negatives.** If the filter says a name is absent, it is absent (from the set the filter was built from), so the "name is free" answer needs no database confirmation.
 - **Tunable false positives.** A "maybe present" answer is confirmed by the database, so a false positive costs one extra query and never produces a wrong answer. The rate is a constructor argument: 0.1% for model validation, 0.01% for the generator.
-- **Small memory, fewer round trips.** 100,000 names fit in ~176 KiB of bits, and checks for new names (the common case at sign-up) are answered by ten SHA-256 hashes in memory instead of a network round trip to PostgreSQL.
+- **Small memory, fewer round trips.** 100,000 names fit in ~176 KiB of bits, and checks for new names (the common case at sign-up) are answered by ten SHA-256 hashes in memory instead of a query to PostgreSQL. (In this code, adding the new name then writes a Redis snapshot; see [Limitations](#limitations).)
 
 ## Tech stack
 
